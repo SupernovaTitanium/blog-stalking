@@ -54,6 +54,17 @@ def looks_like_target_language(text: str | None, target_language: str | None) ->
     return cjk_count >= 4 or (cjk_count >= 2 and latin_count <= cjk_count * 4)
 
 
+def has_translatable_prose(text: str | None) -> bool:
+    """Whether a source text contains words a translation could change.
+
+    Posts whose whole body is a hash, a number, or a URL have nothing to
+    translate; the model can only echo them, so a translation without
+    target-language characters is the correct output, not a failure.
+    """
+    without_urls = re.sub(r"\S+://\S+", " ", text or "")
+    return re.search(r"(?<![A-Za-z0-9])[A-Za-z]{2,}(?![A-Za-z0-9])", without_urls) is not None
+
+
 # Markers that a later retry could still turn into a real translation.
 # Permanent outcomes (content filter, truncation that cannot be split further)
 # are delivered with their marker instead, so they cannot block a run forever.
@@ -185,7 +196,7 @@ class Translator:
                 raise ContentFilterTriggeredError(
                     f"Model returned finish_reason={finish_reason!r}"
                 )
-            return self._parse_digest(content)
+            return self._parse_digest(content, source=chunk)
         except ContentFilterTriggeredError as exc:
             return self._split_and_retry(chunk, _depth, str(exc), self.FILTERED)
         except OutputTruncatedError as exc:
@@ -378,7 +389,7 @@ class Translator:
     # Response parsing
     # ------------------------------------------------------------------
 
-    def _parse_digest(self, raw: str) -> tuple[str, str]:
+    def _parse_digest(self, raw: str, source: str | None = None) -> tuple[str, str]:
         raw = (raw or "").strip()
         if not raw:
             return self.INVALID_RESPONSE, self.INVALID_RESPONSE
@@ -404,8 +415,10 @@ class Translator:
 
         if summary and not looks_like_target_language(summary, self.target_language):
             summary = self.INVALID_RESPONSE
-        if translation and not looks_like_target_language(
-            translation, self.target_language
+        if (
+            translation
+            and not looks_like_target_language(translation, self.target_language)
+            and (source is None or has_translatable_prose(source))
         ):
             translation = self.INVALID_RESPONSE
         summary = self._clamp_summary(summary)

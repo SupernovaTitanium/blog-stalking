@@ -6,7 +6,12 @@ from unittest.mock import MagicMock, patch
 
 from openai import BadRequestError
 
-from translation import PostDigest, Translator, looks_like_target_language
+from translation import (
+    PostDigest,
+    Translator,
+    has_translatable_prose,
+    looks_like_target_language,
+)
 
 # Dummy auth value for the mocked OpenAI client; never a real credential.
 _TEST_AUTH_VALUE = "unit-test-dummy"
@@ -62,6 +67,21 @@ class LooksLikeTargetLanguageTest(unittest.TestCase):
         self.assertTrue(looks_like_target_language("anything", "French"))
 
 
+class HasTranslatableProseTest(unittest.TestCase):
+    def test_hashes_numbers_and_urls_have_no_prose(self) -> None:
+        for text in (
+            "e131fa0bff36774eb8f046777bc231476a8d51753a11bfb80790281f5505cfec",
+            "3.14159 2.71828",
+            "https://example.com/some/path",
+            "",
+        ):
+            self.assertFalse(has_translatable_prose(text), text)
+
+    def test_words_count_as_prose(self) -> None:
+        self.assertTrue(has_translatable_prose("source text"))
+        self.assertTrue(has_translatable_prose("See https://example.com"))
+
+
 class DigestRequestTest(unittest.TestCase):
     def _translator(self, **kwargs) -> Translator:
         return Translator(
@@ -111,6 +131,21 @@ class DigestRequestTest(unittest.TestCase):
         digests = translator.digest_texts(["source text"])
 
         self.assertEqual(digests[0].translation, Translator.INVALID_RESPONSE)
+
+    def test_echoed_translation_of_untranslatable_source_is_accepted(self) -> None:
+        source = "e131fa0bff36774eb8f046777bc231476a8d51753a11bfb80790281f5505cfec"
+        translator = self._translator()
+        translator.client.chat.completions.create = MagicMock(
+            return_value=_response(
+                '{"summary":"提供的內容是一串十六進位字元，未包含其他文字。",'
+                '"translation":"%s"}' % source
+            )
+        )
+
+        digests = translator.digest_texts([source])
+
+        self.assertFalse(digests[0].failed)
+        self.assertEqual(digests[0].translation, source)
 
     def test_bad_summary_is_salvaged_from_good_translation(self) -> None:
         translation = "這是一段足夠長的中文翻譯，用來作為摘要的替代品，包含技術細節與結論。"
