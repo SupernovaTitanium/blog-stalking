@@ -7,10 +7,61 @@ from pathlib import Path
 
 from run_state import (
     RunState,
+    append_pending_digest,
     effective_cutoff,
+    load_pending_digests,
     load_run_state,
+    replace_pending_digests,
     save_run_state,
 )
+
+
+class PendingDigestsTest(unittest.TestCase):
+    def test_round_trip_survives_a_run_killed_mid_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state" / "pending_digests.jsonl"
+            self.assertEqual(load_pending_digests(path), {})
+            append_pending_digest(path, "h1", "摘要", "翻譯")
+            append_pending_digest(path, "h2", "s2", "t2")
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write('{"text": "h3", "summ')
+
+            self.assertEqual(
+                load_pending_digests(path), {"h1": ("摘要", "翻譯"), "h2": ("s2", "t2")}
+            )
+
+    def test_line_torn_inside_a_character_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending_digests.jsonl"
+            append_pending_digest(path, "h1", "摘要", "翻譯")
+            with path.open("ab") as handle:
+                handle.write('{"text": "h2", "summary": "摘'.encode("utf-8")[:-1])
+
+            self.assertEqual(load_pending_digests(path), {"h1": ("摘要", "翻譯")})
+
+    def test_replace_keeps_what_is_left_and_nothing_leaves_no_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending_digests.jsonl"
+            append_pending_digest(path, "h1", "s1", "t1")
+
+            replace_pending_digests(path, {"h2": ("s2", "t2")})
+            self.assertEqual(load_pending_digests(path), {"h2": ("s2", "t2")})
+            replace_pending_digests(path, {})
+
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_state_is_replaced_whole(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "last_run.json"
+            for day in (1, 2):
+                save_run_state(
+                    path,
+                    window_end=datetime(2026, 9, day, tzinfo=timezone.utc),
+                    post_keys=[f"k{day}"],
+                )
+
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["last_run.json"])
+            self.assertEqual(load_run_state(path).seen_posts, ["k2"])
 
 
 class RunStateRoundTripTest(unittest.TestCase):

@@ -10,6 +10,7 @@ from typing import Sequence
 
 import nh3
 import smtplib
+import time
 from loguru import logger
 
 from feeds import FeedPost
@@ -222,7 +223,12 @@ FRAMEWORK = """\
     .post pre {{ white-space: pre-wrap; }}
     .meta {{ color: #666; font-size: 14px; margin-bottom: 12px; }}
     .translation {{ margin-top: 12px; padding: 12px; background: #fff6e6; border-radius: 6px; }}
-    .post-content, .translation {{ max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }}
+    .deep-summary {{ margin-top: 12px; padding: 14px; background: #f3f8ff; border: 1px solid #d5e4f7; border-radius: 6px; }}
+    .original-link-box {{ margin-top: 14px; padding: 12px 14px; background: #eef5ff; border: 1px solid #c5daf7; border-radius: 6px; }}
+    .batch-item {{ padding: 12px 0; border-top: 1px solid #e5e5e5; }}
+    .batch-item:first-of-type {{ border-top: none; padding-top: 4px; }}
+    .mode-badge {{ display: inline-block; background: #e8f0fe; color: #1a56db; border-radius: 999px; padding: 2px 9px; font-size: 12px; font-weight: 600; margin-left: 8px; vertical-align: middle; }}
+    .post-content, .translation, .deep-summary {{ max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }}
     .source-header {{ display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }}
     .source-badge {{ color: #fff; font-size: 13px; padding: 4px 10px; border-radius: 999px; font-weight: bold; }}
     .source-extra {{ color: #444; font-size: 13px; }}
@@ -295,6 +301,81 @@ POST_TEMPLATE = """\
   <div class="translation" style="line-height:1.6; max-width:100%; overflow-wrap:anywhere; word-break:break-word;">
     <strong>Translation ({target_language}):</strong><br/>
     {translation_html}
+  </div>
+</div>
+"""
+
+LONG_POST_TEMPLATE = """\
+<a id="{anchor}" name="{anchor}" style="display:block;height:1px;line-height:1px;"></a>
+<div class="post post-deep-summary" id="{anchor}-section" style="box-sizing:border-box; width:100%; max-width:100%; border:1px solid #c9daf0; border-left:6px solid {accent}; border-radius:6px; padding:16px; background:#fbfdff; margin-bottom:24px; line-height:1.6; overflow-wrap:anywhere; word-break:break-word;">
+  <div style="font-size:20px; font-weight:bold; line-height:1.4; overflow-wrap:anywhere; word-break:break-word;">
+    <a href="{url}" target="_blank" rel="noopener noreferrer" style="color:#222; text-decoration:none;">{title}</a>
+    <span class="mode-badge" style="display:inline-block; background:#e8f0fe; color:#1a56db; border-radius:999px; padding:2px 9px; font-size:12px; font-weight:600; margin-left:8px; vertical-align:middle;">長文深度精要 &middot; 約 {char_count} 字元</span>
+    <span style="font-size:13px; margin-left:10px;">
+      <a href="#overview" style="color:#0066cc; text-decoration:none;">回到摘要</a>
+    </span>
+  </div>
+  <div style="margin-top:6px;">
+    <div class="source-header">
+      {source_badge}
+      <div class="source-extra">
+        {source_extra}
+      </div>
+    </div>
+    {source_tags}
+  </div>
+  <div class="meta">
+    Published: {published} &middot; Source: {source}
+  </div>
+  <div class="deep-summary" style="margin-top:12px; padding:14px; background:#f3f8ff; border:1px solid #d5e4f7; border-radius:6px; line-height:1.65; max-width:100%; overflow-wrap:anywhere; word-break:break-word;">
+    <div style="font-size:15px; font-weight:bold; color:#1a365d; margin-bottom:6px;">結構化深度精要摘要（{target_language}）</div>
+    {deep_summary_html}
+  </div>
+  <div class="original-link-box" style="margin-top:14px; padding:12px 14px; background:#eef5ff; border:1px solid #c5daf7; border-radius:6px;">
+    <a href="{url}" target="_blank" rel="noopener noreferrer" style="display:inline-block; background:#0b57d0; color:#fff; font-weight:bold; text-decoration:none; padding:8px 16px; border-radius:5px; font-size:14px;">閱讀完整原文 &rarr;</a>
+    <div style="margin-top:6px; font-size:12px; color:#555; word-break:break-all;">原文連結：<a href="{url}" target="_blank" rel="noopener noreferrer" style="color:#0b57d0;">{url}</a></div>
+  </div>
+</div>
+"""
+
+BATCH_SECTION_TEMPLATE = """\
+<a id="{anchor}" name="{anchor}" style="display:block;height:1px;line-height:1px;"></a>
+<div class="post batch-digest" id="{anchor}-section" style="box-sizing:border-box; width:100%; max-width:100%; border:1px solid #d6dce5; border-left:6px solid {accent}; border-radius:6px; padding:16px; background:#fafbfc; margin-bottom:24px; line-height:1.6; overflow-wrap:anywhere; word-break:break-word;">
+  <div style="font-size:20px; font-weight:bold; line-height:1.4; overflow-wrap:anywhere; word-break:break-word;">
+    {blog_name}
+    <span class="mode-badge" style="display:inline-block; background:#edf2f7; color:#2d3748; border-radius:999px; padding:2px 9px; font-size:12px; font-weight:600; margin-left:8px; vertical-align:middle;">批次精要彙整 &middot; 共 {count} 篇</span>
+    <span style="font-size:13px; margin-left:10px;">
+      <a href="#overview" style="color:#0066cc; text-decoration:none;">回到摘要</a>
+    </span>
+  </div>
+  <div style="margin-top:6px;">
+    <div class="source-header">
+      {source_badge}
+      <div class="source-extra">
+        {source_extra}
+      </div>
+    </div>
+    {source_tags}
+  </div>
+  <div class="meta">
+    {date_range} &middot; {target_language} 批次摘要
+  </div>
+  <div style="margin-top:8px;">
+    {items_html}
+  </div>
+</div>
+"""
+
+BATCH_ITEM_TEMPLATE = """\
+<div class="batch-item" style="padding:12px 0; border-top:1px solid #e5e5e5;">
+  <div style="font-size:15px; font-weight:bold; line-height:1.45;">
+    <span style="color:#555; margin-right:6px;">{index}.</span>{category_html}<a href="{url}" target="_blank" rel="noopener noreferrer" style="color:#0b57d0; text-decoration:none;">{title}</a>
+  </div>
+  {title_zh_html}
+  <div style="font-size:12px; color:#777; margin:2px 0 6px;">{published}</div>
+  <div style="font-size:14px; color:#222; line-height:1.6;">{summary_html}</div>
+  <div style="margin-top:5px; font-size:12px;">
+    <a href="{url}" target="_blank" rel="noopener noreferrer" style="color:#0066cc; text-decoration:none;">原文連結 &rarr;</a>
   </div>
 </div>
 """
@@ -748,6 +829,81 @@ def _render_translation(text: str | None) -> str:
     return _render_text_with_math(text)
 
 
+def _render_deep_summary(text: str | None) -> str:
+    """Render structured deep summary text (headings + bullets + LaTeX math) to HTML."""
+    if not text or not text.strip():
+        return "<em>尚未產生深度精要摘要</em>"
+    stripped = text.strip()
+    if stripped.startswith("[Translation"):
+        return _render_text_with_math(stripped)
+
+    html_parts: list[str] = []
+    bullet_buffer: list[str] = []
+
+    def flush_bullets() -> None:
+        if not bullet_buffer:
+            return
+        items = "".join(
+            f'<li style="margin:0 0 5px; line-height:1.6;">{_render_text_with_math(item)}</li>'
+            for item in bullet_buffer
+        )
+        html_parts.append(
+            f'<ul style="margin:4px 0 10px; padding-left:20px; list-style-type:disc;">{items}</ul>'
+        )
+        bullet_buffer.clear()
+
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip()
+        if not line:
+            flush_bullets()
+            continue
+        if line.startswith("【") and line.endswith("】") and len(line) <= 32:
+            flush_bullets()
+            html_parts.append(
+                '<h4 style="margin:12px 0 6px; font-size:15px; color:#1a365d; '
+                'border-bottom:1px solid #dbe7f5; padding-bottom:3px;">'
+                f"{escape(line)}</h4>"
+            )
+            continue
+        if line.startswith(("• ", "- ", "* ")):
+            bullet_buffer.append(line[2:].strip())
+            continue
+        flush_bullets()
+        html_parts.append(
+            f'<p style="margin:4px 0 8px; line-height:1.65;">{_render_text_with_math(line)}</p>'
+        )
+
+    flush_bullets()
+    return "".join(html_parts)
+
+
+def _parse_batch_item_translation(
+    translation: str | None, summary: str | None
+) -> tuple[str, str, str]:
+    """Extract ``(category, title_zh, body_summary)`` from a batch item's digest."""
+    raw = (translation or "").strip()
+    if not raw or raw.startswith("[Translation"):
+        fallback = raw or (summary or "").strip()
+        return "", "", fallback
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if len(lines) >= 2:
+        first = lines[0]
+        rest = "\n".join(lines[1:])
+        if first.startswith("【") and "】" in first:
+            end = first.index("】")
+            category = first[1:end].strip()
+            title_zh = first[end + 1 :].strip()
+            return category, title_zh, rest
+        return "", first, rest
+    return "", "", raw
+
+
+def _batch_anchor_id(group: Sequence[FeedPost]) -> str:
+    seed = "||".join(_anchor_id(p) for p in group).encode("utf-8", "ignore")
+    digest = hashlib.md5(seed).hexdigest()[:12]
+    return f"batch-{digest}"
+
+
 def _resolve_accent(post: FeedPost) -> str:
     if post.source_accent:
         return post.source_accent
@@ -837,9 +993,112 @@ def render_email(posts: Sequence[FeedPost], target_language: str) -> str:
     # the (time-ordered) input order.
     ordered = sorted(posts, key=_is_pinned_first_sort_key)
 
+    # Group batch_summary posts by source into a single merged entry positioned
+    # at the first occurrence of that source.
+    batch_groups: dict[str, list[FeedPost]] = {}
+    render_units: list[tuple[str, FeedPost | list[FeedPost]]] = []
+    for post in ordered:
+        if getattr(post, "digest_mode", "full") == "batch_summary":
+            group_key = post.source_name or post.source or post.feed_url or "Batch"
+            if group_key not in batch_groups:
+                batch_groups[group_key] = []
+                render_units.append(("batch", batch_groups[group_key]))
+            batch_groups[group_key].append(post)
+        else:
+            render_units.append(("single", post))
+
     summary_items: list[str] = []
     blocks = []
-    for post in ordered:
+    for kind, unit in render_units:
+        if kind == "batch":
+            assert isinstance(unit, list)
+            lead = unit[0]
+            accent = _resolve_accent(lead)
+            badge = _render_source_badge(lead, accent)
+            source_extra = _render_source_extra(lead)
+            tags_html = _render_source_tags(lead)
+            anchor = _batch_anchor_id(unit)
+            blog_name = escape(lead.source_name or lead.source or "Unknown")
+            author_html = ""
+            if lead.source_owner:
+                author_html = (
+                    f'<div style="font-size:12px; color:#777; margin-bottom:4px;">'
+                    f"{escape(lead.source_owner)}</div>"
+                )
+            overview_rows: list[str] = []
+            batch_item_blocks: list[str] = []
+            for idx, item in enumerate(unit, 1):
+                cat, title_zh, body_summary = _parse_batch_item_translation(
+                    item.translation, item.summary
+                )
+                cat_chip = (
+                    '<span style="display:inline-block; background:#edf2f7; color:#2d3748; '
+                    'border-radius:4px; padding:1px 6px; font-size:11px; font-weight:600; '
+                    f'margin-right:6px;">{escape(cat)}</span>'
+                    if cat
+                    else ""
+                )
+                title_zh_html = (
+                    f'<div style="font-size:13px; color:#444; margin-top:2px;">{escape(title_zh)}</div>'
+                    if title_zh
+                    else ""
+                )
+                item_url = escape(item.url or "#", quote=True)
+                item_title = escape(item.title or "Untitled")
+                overview_rows.append(
+                    '<li style="margin:0 0 4px; line-height:1.5;">'
+                    f'{cat_chip}<a href="{item_url}" target="_blank" rel="noopener noreferrer" '
+                    f'style="color:#0066cc; text-decoration:none;">{item_title}</a>'
+                    "</li>"
+                )
+                batch_item_blocks.append(
+                    BATCH_ITEM_TEMPLATE.format(
+                        index=idx,
+                        category_html=cat_chip,
+                        url=item_url,
+                        title=item_title,
+                        title_zh_html=title_zh_html,
+                        published=_format_datetime(item.published),
+                        summary_html=_render_text_with_math(body_summary)
+                        if body_summary
+                        else "<em>尚未產生摘要</em>",
+                    )
+                )
+            summary_items.append(
+                '<div class="summary-item" style="padding:12px 0; border-top:1px solid #eee;">'
+                f'<h3 style="margin:0 0 6px; font-size:16px; color:#222;">'
+                f'<a href="#{anchor}" style="color:#222; text-decoration:none;">'
+                f"{blog_name}（批次精要彙整 · 共 {len(unit)} 篇）</a></h3>"
+                f"{author_html}"
+                '<ul style="margin:0; padding-left:18px; list-style-type:disc;">'
+                f'{"".join(overview_rows)}</ul></div>'
+            )
+            dates = sorted(p.published for p in unit)
+            first_dt = _format_datetime(dates[0])
+            last_dt = _format_datetime(dates[-1])
+            date_range = (
+                f"Published: {first_dt}"
+                if first_dt == last_dt
+                else f"Published: {first_dt} ~ {last_dt}"
+            )
+            blocks.append(
+                BATCH_SECTION_TEMPLATE.format(
+                    anchor=anchor,
+                    accent=accent,
+                    blog_name=blog_name,
+                    count=len(unit),
+                    source_badge=badge,
+                    source_extra=source_extra,
+                    source_tags=tags_html,
+                    date_range=date_range,
+                    target_language=escape(target_language),
+                    items_html="".join(batch_item_blocks),
+                )
+            )
+            continue
+
+        assert isinstance(unit, FeedPost)
+        post = unit
         accent = _resolve_accent(post)
         badge = _render_source_badge(post, accent)
         source_extra = _render_source_extra(post)
@@ -848,66 +1107,173 @@ def render_email(posts: Sequence[FeedPost], target_language: str) -> str:
         author_html = ""
         if post.source_owner:
             author_html = f'<div style="font-size:12px; color:#777; margin-bottom:4px;">{escape(post.source_owner)}</div>'
+        is_deep = getattr(post, "digest_mode", "full") == "deep_summary"
+        summary_title = escape(post.title or "Untitled")
+        if is_deep:
+            summary_title += (
+                ' <span style="display:inline-block; background:#e8f0fe; color:#1a56db; '
+                'border-radius:999px; padding:1px 7px; font-size:11px; font-weight:600; '
+                'margin-left:4px;">長文精要</span>'
+            )
         summary_items.append(
             SUMMARY_ITEM_TEMPLATE.format(
                 blog_name=escape(post.source_name or post.source or "Unknown"),
-                title=escape(post.title or "Untitled"),
+                title=summary_title,
                 summary=_render_summary_text(post),
                 anchor=anchor,
                 author_html=author_html,
             )
         )
-        blocks.append(
-            POST_TEMPLATE.format(
-                title=escape(post.title or "Untitled"),
-                url=escape(post.url or "#", quote=True),
-                published=_format_datetime(post.published),
-                original_html=sanitize_post_html(post.content_html),
-                source=escape(post.source or "Unknown"),
-                target_language=escape(target_language),
-                translation_html=_render_translation(post.translation),
-                source_badge=badge,
-                source_extra=source_extra,
-                source_tags=tags_html,
-                accent=accent,
-                anchor=anchor,
+        if is_deep:
+            blocks.append(
+                LONG_POST_TEMPLATE.format(
+                    title=escape(post.title or "Untitled"),
+                    url=escape(post.url or "#", quote=True),
+                    published=_format_datetime(post.published),
+                    source=escape(post.source or "Unknown"),
+                    target_language=escape(target_language),
+                    deep_summary_html=_render_deep_summary(post.translation),
+                    char_count=f"{len(post.content_text or ''):,}",
+                    source_badge=badge,
+                    source_extra=source_extra,
+                    source_tags=tags_html,
+                    accent=accent,
+                    anchor=anchor,
+                )
             )
-        )
+        else:
+            blocks.append(
+                POST_TEMPLATE.format(
+                    title=escape(post.title or "Untitled"),
+                    url=escape(post.url or "#", quote=True),
+                    published=_format_datetime(post.published),
+                    original_html=sanitize_post_html(post.content_html),
+                    source=escape(post.source or "Unknown"),
+                    target_language=escape(target_language),
+                    translation_html=_render_translation(post.translation),
+                    source_badge=badge,
+                    source_extra=source_extra,
+                    source_tags=tags_html,
+                    accent=accent,
+                    anchor=anchor,
+                )
+            )
     summary_html = SUMMARY_SECTION_TEMPLATE.format(items="".join(summary_items))
     details_html = "<br><br>".join(blocks)
     return FRAMEWORK.format(content=f"{summary_html}<br><br>{details_html}")
 
 
-def send_email(
-    sender: str,
-    receiver: str,
-    password: str,
-    smtp_server: str,
-    smtp_port: int,
-    html: str,
-    subject: str,
-) -> None:
-    def _format_addr(addr: str) -> str:
-        name, email = parseaddr(addr)
-        return formataddr((Header(name or "", "utf-8").encode(), email))
+def _format_addr(addr: str) -> str:
+    name, email = parseaddr(addr)
+    return formataddr((Header(name or "", "utf-8").encode(), email))
 
-    msg = MIMEText(html, "html", "utf-8")
-    msg["From"] = _format_addr(f"Blog Pusher <{sender}>")
-    msg["To"] = _format_addr(f"You <{receiver}>")
-    msg["Subject"] = Header(subject, "utf-8").encode()
 
-    try:
-        server = smtplib.SMTP(smtp_server, smtp_port, timeout=30)
-        server.starttls()
-    except Exception as exc:
-        logger.debug(f"Falling back to SMTPS: {exc}")
-        server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=30)
+class Mailer:
+    """One SMTP session for all the emails of a run.
 
-    try:
-        server.login(sender, password)
-        server.sendmail(sender, [receiver], msg.as_string())
-    finally:
+    Connecting, STARTTLS and login take about two seconds, most of what a
+    digest part costs to send, so the session opens with the first message
+    and is reused for the rest. Use it as a context manager.
+    """
+
+    RECONNECT_DELAY_SECONDS = 5.0
+
+    def __init__(
+        self,
+        sender: str,
+        receiver: str,
+        password: str,
+        smtp_server: str,
+        smtp_port: int,
+    ) -> None:
+        self.sender = sender
+        self.receiver = receiver
+        self.password = password
+        self.smtp_server = smtp_server
+        self.smtp_port = smtp_port
+        self._server: smtplib.SMTP | None = None
+
+    def __enter__(self) -> Mailer:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+    def send(self, html: str, subject: str) -> None:
+        msg = MIMEText(html, "html", "utf-8")
+        msg["From"] = _format_addr(f"Blog Pusher <{self.sender}>")
+        msg["To"] = _format_addr(f"You <{self.receiver}>")
+        msg["Subject"] = Header(subject, "utf-8").encode()
+
+        if self._server is not None and not _alive(self._server):
+            # Servers cap how long and for how many messages a session may be
+            # reused. Nothing of this message has gone out yet, so a new
+            # session can take it.
+            logger.debug("SMTP session no longer usable; reconnecting.")
+            self.close()
+        if self._server is None:
+            self._server = self._connect()
         try:
-            server.quit()
+            self._server.sendmail(self.sender, [self.receiver], msg.as_string())
         except Exception:
-            pass
+            # Never sent a second time here: the server may have accepted the
+            # message and only its reply got lost. The caller reports the
+            # part as failed and the next run delivers its posts.
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._server is not None:
+            _quit(self._server)
+            self._server = None
+
+    def _connect(self) -> smtplib.SMTP:
+        """Open a session, asking a second time if the first attempt fails.
+
+        Nothing has been sent at this point, so repeating is safe, and a
+        failed handshake would otherwise cost a whole part of the digest.
+        """
+        try:
+            return self._open()
+        except smtplib.SMTPAuthenticationError:
+            raise  # the server's answer; the same credentials get it again
+        except (smtplib.SMTPException, OSError) as exc:
+            logger.warning(f"SMTP session could not be opened ({exc}); trying once more.")
+            time.sleep(self.RECONNECT_DELAY_SECONDS)
+            return self._open()
+
+    def _open(self) -> smtplib.SMTP:
+        server = None
+        try:
+            server = smtplib.SMTP(self.smtp_server, self.smtp_port, timeout=30)
+            server.starttls()
+        except Exception as starttls_error:
+            if server is not None:
+                server.close()
+            try:
+                server = smtplib.SMTP_SSL(self.smtp_server, self.smtp_port, timeout=30)
+            except Exception:
+                # On a STARTTLS port the SMTPS attempt can only fail with a
+                # TLS error that says nothing; this is the one worth reading.
+                logger.warning(f"SMTP with STARTTLS failed: {starttls_error}")
+                raise
+        try:
+            server.login(self.sender, self.password)
+        except Exception:
+            _quit(server)
+            raise
+        return server
+
+
+def _alive(server: smtplib.SMTP) -> bool:
+    try:
+        return server.noop()[0] == 250
+    except (smtplib.SMTPException, OSError):
+        return False
+
+
+def _quit(server: smtplib.SMTP) -> None:
+    try:
+        server.quit()
+    except Exception:
+        server.close()  # quit() closes the socket only after a clean goodbye

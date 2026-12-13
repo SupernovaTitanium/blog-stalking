@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import smtplib
+import ssl
 import unittest
 from datetime import datetime, timedelta, timezone
+from email import message_from_string
+from email.header import decode_header, make_header
+from unittest.mock import patch
 
 from construct_email import (
+    Mailer,
     _format_datetime,
     _render_summary_text,
     _render_translation,
@@ -297,6 +303,208 @@ class EmailPinnedOrderingTest(unittest.TestCase):
         self.assertLess(
             rendered.index("Pinned post</a>"), rendered.index("Regular post</a>")
         )
+
+
+class MailerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        sessions: list = []
+        self.sessions = sessions
+        born_broken: set[int] = set()  # positions of sessions that never work
+        self.born_broken = born_broken
+
+        class FakeSMTP:
+            def __init__(self, host, port, timeout=None) -> None:
+                self.subjects: list[str] = []
+                self.broken = len(sessions) in born_broken
+                self.loses_replies = False  # accepts a message, then drops the line
+                self.logins = 0
+                self.closed = False
+                sessions.append(self)
+
+            def starttls(self) -> None:
+                pass
+
+            def login(self, user, password) -> None:
+                self.logins += 1
+
+            def noop(self):
+                if self.broken:
+                    raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+                return 250, b"OK"
+
+            def sendmail(self, sender, receivers, message) -> None:
+                if self.broken:
+                    raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+                subject = message_from_string(message)["Subject"]
+                self.subjects.append(str(make_header(decode_header(subject))))
+                if self.loses_replies:
+                    raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+
+            def quit(self) -> None:
+                if self.broken:
+                    raise smtplib.SMTPServerDisconnected("please run connect() first")
+                self.closed = True
+
+            def close(self) -> None:
+                self.closed = True
+
+        self.fake_smtp = FakeSMTP
+        patcher = patch("construct_email.smtplib.SMTP", FakeSMTP)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _mailer(self) -> Mailer:
+        return Mailer(
+            sender="a@example.com",
+            receiver="b@example.com",
+            password="unit-test-dummy",
+            smtp_server="smtp.example.com",
+            smtp_port=587,
+        )
+
+    def test_one_session_carries_every_message(self) -> None:
+        with self._mailer() as mailer:
+            for part in ("1", "2", "3"):
+                mailer.send("<p>body</p>", part)
+
+        (session,) = self.sessions
+        self.assertEqual(session.subjects, ["1", "2", "3"])
+        self.assertEqual(session.logins, 1)
+        self.assertTrue(session.closed)
+
+    def test_message_goes_out_on_a_new_session_when_the_old_one_died(self) -> None:
+        with self._mailer() as mailer:
+            mailer.send("<p>body</p>", "1")
+            self.sessions[0].broken = True
+            mailer.send("<p>body</p>", "2")
+            mailer.send("<p>body</p>", "3")
+
+        first, second = self.sessions
+        self.assertEqual(first.subjects, ["1"])
+        self.assertTrue(first.closed)
+        self.assertEqual(second.subjects, ["2", "3"])
+
+    def test_session_given_up_for_smtps_is_closed(self) -> None:
+        unsupported = smtplib.SMTPNotSupportedError("STARTTLS extension not supported")
+        with patch.object(self.fake_smtp, "starttls", side_effect=unsupported), patch(
+            "construct_email.smtplib.SMTP_SSL", self.fake_smtp
+        ):
+            with self._mailer() as mailer:
+                mailer.send("<p>body</p>", "1")
+
+        plain, over_tls = self.sessions
+        self.assertTrue(plain.closed)
+        self.assertEqual((plain.logins, plain.subjects), (0, []))
+        self.assertEqual(over_tls.subjects, ["1"])
+
+    def test_session_that_fails_to_open_is_tried_once_more(self) -> None:
+        # 2026-10-28: a failed handshake cost one part of seventeen.
+        handshake = [ssl.SSLError("EOF occurred in violation of protocol"), None]
+        with patch.object(self.fake_smtp, "starttls", side_effect=handshake), patch(
+            "construct_email.smtplib.SMTP_SSL",
+            side_effect=ssl.SSLError("[SSL: WRONG_VERSION_NUMBER] wrong version number"),
+        ), patch("construct_email.time.sleep") as sleep:
+            with self._mailer() as mailer:
+                mailer.send("<p>body</p>", "1")
+
+        failed, opened = self.sessions
+        self.assertTrue(failed.closed)
+        self.assertEqual(opened.subjects, ["1"])
+        sleep.assert_called_once()
+
+    def test_rejected_login_is_not_tried_again(self) -> None:
+        rejected = smtplib.SMTPAuthenticationError(535, b"Username and Password not accepted")
+        with patch.object(self.fake_smtp, "login", side_effect=rejected), patch(
+            "construct_email.time.sleep"
+        ) as sleep:
+            with self._mailer() as mailer:
+                with self.assertRaises(smtplib.SMTPAuthenticationError):
+                    mailer.send("<p>body</p>", "1")
+
+        (session,) = self.sessions
+        self.assertTrue(session.closed)
+        sleep.assert_not_called()
+
+    def test_message_whose_acknowledgement_was_lost_is_not_sent_twice(self) -> None:
+        with self._mailer() as mailer:
+            mailer.send("<p>body</p>", "1")
+            self.sessions[0].loses_replies = True
+            with self.assertRaises(smtplib.SMTPServerDisconnected):
+                mailer.send("<p>body</p>", "2")
+            mailer.send("<p>body</p>", "3")
+
+        delivered = [subject for session in self.sessions for subject in session.subjects]
+        self.assertEqual(delivered, ["1", "2", "3"])
+        self.assertEqual(len(self.sessions), 2)
+
+    def test_failure_on_a_new_session_is_raised_and_the_next_message_reconnects(self) -> None:
+        self.born_broken.add(0)
+
+        with self._mailer() as mailer:
+            with self.assertRaises(smtplib.SMTPServerDisconnected):
+                mailer.send("<p>body</p>", "1")
+            mailer.send("<p>body</p>", "2")
+
+        first, second = self.sessions
+        self.assertTrue(first.closed)
+        self.assertEqual(second.subjects, ["2"])
+
+
+class LongArticleAndBatchEmailRenderingTest(unittest.TestCase):
+    def test_deep_summary_post_renders_structured_summary_and_prominent_link(self) -> None:
+        post = _post("長文核心概覽")
+        post.title = "Deep Dive on Transformers"
+        post.url = "https://example.com/deep-dive"
+        post.content_html = "<p>RAW_ORIGINAL_HTML_SHOULD_NOT_APPEAR</p>"
+        post.content_text = "x" * 12500
+        post.digest_mode = "deep_summary"
+        post.translation = (
+            "【核心論點】\n提出新的注意力機制 $O(n)$。\n\n"
+            "【關鍵要點】\n• 第一個重點\n• 第二個重點\n\n"
+            "【結論與啟示】\n• 顯著降低記憶體占用"
+        )
+
+        rendered = render_email([post], "Chinese (Traditional)")
+
+        self.assertIn("post-deep-summary", rendered)
+        self.assertIn("結構化深度精要摘要", rendered)
+        self.assertIn("長文精要", rendered)
+        self.assertIn("約 12,500 字元", rendered)
+        self.assertIn("【核心論點】", rendered)
+        self.assertIn("<li", rendered)
+        self.assertIn('class="math-inline"', rendered)
+        self.assertIn("閱讀完整原文", rendered)
+        self.assertIn('href="https://example.com/deep-dive"', rendered)
+        self.assertNotIn("RAW_ORIGINAL_HTML_SHOULD_NOT_APPEAR", rendered)
+
+    def test_batch_summary_posts_merge_into_single_email_block(self) -> None:
+        posts: list[FeedPost] = []
+        for i in range(1, 5):
+            p = _post(f"第 {i} 篇摘要")
+            p.id = f"tr-{i}"
+            p.url = f"https://eccc.weizmann.ac.il/report/2026/37{i}"
+            p.title = f"TR26-37{i} | Paper {i}"
+            p.source = "Theory of Computing Report"
+            p.source_name = "Theory of Computing Report"
+            p.feed_url = "https://theory.report/rss20.xml"
+            p.digest_mode = "batch_summary"
+            p.translation = f"【論文】中文標題 {i}\n這是第 {i} 篇論文的精要摘要。"
+            posts.append(p)
+        short = _post("短文摘要")
+        short.title = "Short Note"
+        short.translation = "短文全文翻譯"
+
+        rendered = render_email([short, *posts], "Chinese (Traditional)")
+
+        self.assertEqual(rendered.count('class="post batch-digest"'), 1)
+        self.assertIn("共 4 篇", rendered)
+        self.assertIn("Short Note", rendered)
+        self.assertIn("短文全文翻譯", rendered)
+        for i in range(1, 5):
+            self.assertIn(f"https://eccc.weizmann.ac.il/report/2026/37{i}", rendered)
+            self.assertIn(f"TR26-37{i} | Paper {i}", rendered)
+            self.assertIn(f"中文標題 {i}", rendered)
+            self.assertIn(f"這是第 {i} 篇論文的精要摘要。", rendered)
 
 
 if __name__ == "__main__":

@@ -193,7 +193,8 @@
       "tcs",
       "jobs",
       "community"
-    ]
+    ],
+    "batch_size": 10
   },
   {
     "name": "Adversarial Intelligence",
@@ -362,7 +363,11 @@
   {
     "name": "Connectionism",
     "site": "https://thinkingmachines.ai/blog",
-    "feed": "https://thinkingmachines.ai/blog/index.xml"
+    "feed": "https://thinkingmachines.ai/blog/",
+    "parser": "html_time_listing",
+    "owner": "Thinking Machines Lab",
+    "category": "Industry research lab",
+    "description": "Research blog from Thinking Machines Lab (site removed RSS after Astro migration; parsed from the blog listing page)."
   },
   {
     "name": "Greg Brockman",
@@ -423,17 +428,6 @@
     "owner": "John Baez",
     "category": "Individual researcher",
     "description": "Mathematics, network theory, and applied category theory.",
-    "tags": [
-      "math",
-      "category theory"
-    ]
-  },
-  {
-    "name": "The n-Category Cafe",
-    "site": "https://golem.ph.utexas.edu/category/",
-    "feed": "https://golem.ph.utexas.edu/category/atom10.xml",
-    "category": "Research collective",
-    "description": "Group blog on category theory and mathematical physics.",
     "tags": [
       "math",
       "category theory"
@@ -564,7 +558,7 @@
   {
     "name": "Xi'an's Og",
     "site": "https://xianblog.wordpress.com",
-    "feed": "https://xianblog.wordpress.com/feed/",
+    "feed": "https://xianblog.wordpress.com/feed/atom/",
     "owner": "Christian Robert",
     "category": "Individual researcher",
     "description": "Bayesian statistics from a Paris-Dauphine professor.",

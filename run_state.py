@@ -5,19 +5,33 @@ the post keys it delivered. The next run derives its cutoff from
 ``max(now - window_hours, last window_end - grace)`` so scheduled-run delays
 or a failed day no longer leave permanent gaps, and ``seen_posts`` suppresses
 re-delivery when windows overlap (e.g. a manual run plus the nightly cron).
+
+Next to the state file, ``pending_digests.jsonl`` holds the digests a run has
+paid the LLM for and not yet delivered, so a run that is killed, or whose
+email fails, does not buy them a second time.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Mapping, Optional
 
 DEFAULT_STATE_FILE = "state/last_run.json"
+PENDING_DIGESTS_FILE = "pending_digests.jsonl"
 STATE_GRACE_MINUTES = 10
 MAX_SEEN_POSTS = 1000
+
+
+def _replace_file(path: Path, text: str) -> None:
+    """Write ``text`` so that a kill mid-write leaves the previous file whole."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(text, encoding="utf-8")
+    os.replace(temporary, path)
 
 
 @dataclass
@@ -63,10 +77,44 @@ def save_run_state(
         "window_end": window_end.astimezone(timezone.utc).isoformat(),
         "seen_posts": seen,
     }
+    _replace_file(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def load_pending_digests(path: Path) -> dict[str, tuple[str, str]]:
+    """Undelivered digests as ``{text hash: (summary, translation)}``."""
+    try:
+        # A run killed mid-write can leave half a character as well as half a line.
+        lines = path.read_bytes().decode("utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return {}
+    pending: dict[str, tuple[str, str]] = {}
+    for line in lines:
+        try:
+            record = json.loads(line)
+            pending[record["text"]] = (record["summary"], record["translation"])
+        except (ValueError, KeyError, TypeError):
+            continue  # the line a killed run was in the middle of writing
+    return pending
+
+
+def _pending_line(text_hash: str, summary: str, translation: str) -> str:
+    record = {"text": text_hash, "summary": summary, "translation": translation}
+    return json.dumps(record, ensure_ascii=False) + "\n"
+
+
+def append_pending_digest(path: Path, text_hash: str, summary: str, translation: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(_pending_line(text_hash, summary, translation))
+
+
+def replace_pending_digests(path: Path, pending: Mapping[str, tuple[str, str]]) -> None:
+    """Keep only ``pending``; a run that delivered everything leaves no file."""
+    if not pending:
+        path.unlink(missing_ok=True)
+        return
+    _replace_file(
+        path, "".join(_pending_line(key, *digest) for key, digest in pending.items())
     )
 
 

@@ -9,11 +9,16 @@ never escape this module.
 from __future__ import annotations
 
 import calendar
+import errno
+import functools
 import gzip
+import http.client
 import ipaddress
 import json
 import re
+import selectors
 import socket
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -22,11 +27,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html import escape as html_escape, unescape as html_unescape
 from pathlib import Path
-from typing import Any, List, Mapping, Optional
+from typing import Any, Callable, List, Mapping, Optional, Sequence
 from urllib.parse import urljoin, urlparse, urlunparse
 
 import feedparser
 from bs4 import BeautifulSoup
+from feedparser.sanitizer import _sanitize_html
+from feedparser.urls import resolve_relative_uris
 from loguru import logger
 
 
@@ -44,6 +51,7 @@ class FeedConfig:
     tags: Optional[list[str]] = None
     pinned: bool = False
     parser: Optional[str] = None
+    batch_size: Optional[int] = None
 
 
 def load_feed_configs_from_file(path: str) -> list[FeedConfig]:
@@ -85,6 +93,15 @@ def load_feed_configs_from_file(path: str) -> list[FeedConfig]:
             tags = [str(tag).strip() for tag in tags if str(tag).strip()]
         else:
             tags = []
+        raw_batch_size = entry.get("batch_size")
+        batch_size: Optional[int] = None
+        if raw_batch_size is not None and str(raw_batch_size).strip() != "":
+            try:
+                parsed_batch = int(raw_batch_size)
+                if parsed_batch > 1:
+                    batch_size = parsed_batch
+            except (TypeError, ValueError):
+                batch_size = None
         configs.append(
             FeedConfig(
                 url=url,
@@ -97,6 +114,7 @@ def load_feed_configs_from_file(path: str) -> list[FeedConfig]:
                 tags=tags or None,
                 pinned=bool(entry.get("pinned")),
                 parser=(entry.get("parser") or "").strip() or None,
+                batch_size=batch_size,
             )
         )
     return configs
@@ -123,6 +141,8 @@ class FeedPost:
     translation: Optional[str] = None
     pinned: bool = False
     timestamp_known: bool = True
+    digest_mode: str = "full"
+    batch_size: Optional[int] = None
 
 
 @dataclass
@@ -133,7 +153,12 @@ class Entry:
     link: str
     title: str
     published: Optional[datetime]
+    # Final HTML, from parsers that produce it themselves (jekyll_listing).
     content_html: str
+    # A feedparser entry instead carries the payloads its feed offered, best
+    # first, each as (markup as the feed gave it, feedparser's detail dict).
+    # _entry_html() finishes one, for the entries fetch_recent_posts() keeps.
+    raw_content: Sequence[tuple[str, Mapping[str, Any]]] = ()
 
 
 @dataclass
@@ -152,6 +177,15 @@ _FEED_HEADERS = {
         "text/html;q=0.9, */*;q=0.8"
     ),
 }
+
+# Budget for the TCP handshake across all of a host's addresses, raced. A
+# host that has not answered by then is down for this run.
+_CONNECT_TIMEOUT = 8.0
+# RFC 8305 "Connection Attempt Delay": the head start each address gets
+# before the next one is tried alongside it.
+_CONNECT_STAGGER = 0.25
+# Per socket operation once connected (TLS handshake, each read).
+_READ_TIMEOUT = 20.0
 
 _INVALID_XML_BYTES = re.compile(rb"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")
 _INVALID_XML_CHARS = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\uD800-\uDFFF\uFFFE\uFFFF]")
@@ -432,10 +466,157 @@ def _assert_public_host(url: str) -> None:
             )
 
 
+class _ConnectTimeout(TimeoutError):
+    """No address of the host completed a handshake within the connect budget."""
+
+
+def _race_connect(
+    addrinfos,
+    *,
+    timeout: float = _CONNECT_TIMEOUT,
+    stagger: float = _CONNECT_STAGGER,
+) -> socket.socket:
+    """Connect to whichever address completes its handshake first.
+
+    ``socket.create_connection`` walks a host's addresses one at a time and
+    gives each the full timeout, so a host whose first A record is
+    unreachable costs a whole timeout on every request although its second
+    answers in milliseconds. Here each address gets a ``stagger`` head start
+    over the next and all of them share one ``timeout`` (Happy Eyeballs,
+    RFC 8305). The returned socket is still non-blocking.
+    """
+    deadline = time.monotonic() + timeout
+    waiting = list(addrinfos)
+    pending: list[socket.socket] = []
+    failure: OSError | None = None
+    with selectors.DefaultSelector() as selector:
+        try:
+            while waiting or pending:
+                if waiting:
+                    family, kind, proto, _, address = waiting.pop(0)
+                    sock = socket.socket(family, kind, proto)
+                    sock.setblocking(False)
+                    try:
+                        sock.connect(address)
+                    except BlockingIOError:
+                        pass  # handshake under way
+                    except OSError as exc:
+                        sock.close()
+                        failure = exc
+                        continue
+                    selector.register(sock, selectors.EVENT_WRITE, address[0])
+                    pending.append(sock)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _ConnectTimeout("timed out")
+                wait = min(stagger, remaining) if waiting else remaining
+                for key, _ in selector.select(wait):
+                    sock = key.fileobj
+                    selector.unregister(sock)
+                    pending.remove(sock)
+                    code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    if code == 0:
+                        return sock
+                    sock.close()
+                    failure = OSError(
+                        code,
+                        f"connect to {key.data} failed "
+                        f"({errno.errorcode.get(code, code)})",
+                    )
+        finally:
+            for sock in pending:
+                sock.close()
+    raise failure or OSError("host has no addresses")
+
+
+def _connect_racing(address, timeout=_READ_TIMEOUT, source_address=None) -> socket.socket:
+    """``socket.create_connection`` stand-in for every feed request."""
+    host, port = address
+    sock = _race_connect(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+    sock.settimeout(timeout)
+    return sock
+
+
+class _RacingHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect_racing
+
+
+class _RacingHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect_racing
+
+
+class _RacingHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_RacingHTTPConnection, req)
+
+
+def _truststore_ssl_context() -> ssl.SSLContext | None:
+    """Build an OS-native SSLContext via truststore when available.
+
+    Used only as a fallback after OpenSSL raises SSLCertVerificationError
+    (e.g. Columbia Math on Windows hosts whose local ROOT store has not yet
+    cached SSL.com's root CA). Keeping the default OpenSSL context on the
+    primary opener preserves the normal TLS fingerprint so CDNs like
+    WordPress.com (a8c-cdn) do not issue 403 browser challenges.
+    """
+    try:
+        import truststore
+
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except Exception:
+        return None
+
+
+class _RacingHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(
+            _RacingHTTPSConnection,
+            req,
+            context=self._context,
+            check_hostname=self._check_hostname,
+        )
+
+
+@functools.lru_cache(maxsize=None)
+def _opener() -> urllib.request.OpenerDirector:
+    # Built on first use, not at import: the proxy settings are read from the
+    # environment here, and main.py loads .env after importing this module.
+    return urllib.request.build_opener(_RacingHTTPHandler, _RacingHTTPSHandler)
+
+
+@functools.lru_cache(maxsize=None)
+def _truststore_opener() -> urllib.request.OpenerDirector | None:
+    ctx = _truststore_ssl_context()
+    if ctx is None:
+        return None
+    return urllib.request.build_opener(
+        _RacingHTTPHandler(), _RacingHTTPSHandler(context=ctx)
+    )
+
+
+def _is_cert_verify_error(exc: BaseException) -> bool:
+    return isinstance(exc, ssl.SSLCertVerificationError) or isinstance(
+        getattr(exc, "reason", None), ssl.SSLCertVerificationError
+    )
+
+
 def _fetch_feed_bytes_once(url: str, max_bytes: int | None = None) -> bytes:
     _assert_public_host(url)
     request = urllib.request.Request(url, headers=_FEED_HEADERS)
-    with urllib.request.urlopen(request, timeout=20) as response:
+    try:
+        response_ctx = _opener().open(request, timeout=_READ_TIMEOUT)
+    except Exception as exc:
+        if not _is_cert_verify_error(exc):
+            raise
+        fallback_opener = _truststore_opener()
+        if fallback_opener is None:
+            raise
+        response_ctx = fallback_opener.open(request, timeout=_READ_TIMEOUT)
+    with response_ctx as response:
         data = response.read(max_bytes) if max_bytes else response.read()
         encoding = (response.headers.get("Content-Encoding") or "").lower()
     if encoding in ("gzip", "x-gzip"):
@@ -448,24 +629,42 @@ def _fetch_feed_bytes_once(url: str, max_bytes: int | None = None) -> bytes:
     return data
 
 
+def _is_timeout(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or isinstance(
+        getattr(exc, "reason", None), TimeoutError
+    )
+
+
+def _requests_worth_making(exc: Exception, attempts: int) -> int:
+    """How many requests in total a failure like ``exc`` justifies."""
+    if isinstance(exc, urllib.error.HTTPError):
+        # 5xx and 429 mean "not now": wordpress.com answers 503 to part of a
+        # burst of feed requests and 200 a second later. Any other status is
+        # the server's answer and asking again gets the same one.
+        return attempts if exc.code >= 500 or exc.code == 429 else 1
+    if isinstance(getattr(exc, "reason", None), _ConnectTimeout):
+        # No address answered for the whole connect budget: the host is down.
+        return 1
+    if _is_timeout(exc):
+        # The server accepted the request and stalled: worth one more, but
+        # every further one costs the full read timeout again.
+        return min(attempts, 2)
+    # DNS races under concurrency, connection resets: fail fast, often pass.
+    return attempts
+
+
 def _fetch_feed_bytes(
     url: str, attempts: int = 3, max_bytes: int | None = None
 ) -> bytes:
-    # Transient low-level failures (DNS races under concurrency, connection
-    # resets) deserve a retry; HTTP error statuses are server responses and
-    # are re-raised untouched.
-    last_exc: Exception | None = None
-    for attempt in range(max(1, attempts)):
+    failures = 0
+    while True:
         try:
             return _fetch_feed_bytes_once(url, max_bytes)
-        except urllib.error.HTTPError:
-            raise
         except Exception as exc:
-            last_exc = exc
-            if attempt < attempts - 1:
-                time.sleep(1.0 * (attempt + 1))
-    assert last_exc is not None
-    raise last_exc
+            failures += 1
+            if failures >= _requests_worth_making(exc, attempts):
+                raise
+        time.sleep(1.0 * failures)
 
 
 def _sanitize_feed_payload(payload: bytes) -> bytes:
@@ -565,54 +764,99 @@ class _FeedBudgetExceeded(RuntimeError):
 def _fetch_payload_with_www_fallback(url: str, seen: set[str]) -> tuple[bytes, str]:
     try:
         return _fetch_feed_bytes(url), url
-    except Exception:
+    except Exception as original:
         fallback_url = _with_www(url)
-        if fallback_url and fallback_url not in seen:
-            seen.add(fallback_url)
+        if not fallback_url or fallback_url in seen:
+            raise
+        seen.add(fallback_url)
+        try:
             return _fetch_feed_bytes(fallback_url), fallback_url
-        raise
+        except Exception:
+            # The www host was a guess; report what the real URL answered.
+            raise original from None
 
 
-def _entry_content_html(entry: Mapping[str, Any]) -> str:
-    """Pick the best HTML payload from a feedparser entry."""
+_HTML_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
 
-    def _coerce(candidate: Any) -> str:
-        if not candidate:
-            return ""
-        if isinstance(candidate, str):
-            return candidate
-        if isinstance(candidate, (list, tuple)):
-            for item in candidate:
-                value = _coerce(item)
-                if value:
-                    return value
-            return ""
-        if isinstance(candidate, dict):
-            return candidate.get("value") or ""
-        return getattr(candidate, "value", None) or ""
 
-    value = _coerce(entry.get("content"))
-    if value:
+def _parse_payload(payload: bytes) -> feedparser.FeedParserDict:
+    """Parse feed bytes, leaving embedded markup for :func:`_finish_markup`."""
+    return feedparser.parse(payload, sanitize_html=False, resolve_relative_uris=False)
+
+
+def _finish_markup(value: str, detail: Mapping[str, Any]) -> str:
+    """Resolve relative URIs in, and sanitize, one piece of feed markup.
+
+    feedparser does both while parsing, to every element of every entry,
+    which was ~70% of the fetch phase's CPU although a feed's archive is
+    mostly entries older than the window. Feeds are parsed with both steps
+    off (:func:`_parse_payload`) and the markup that is actually used goes
+    through the same two feedparser functions here, with the arguments
+    feedparser itself passes: ``detail`` is the element's feedparser detail
+    dict, markup without a declared type counts as HTML, and the encoding is
+    always UTF-8 because feedparser transcodes the payload before parsing.
+
+    One difference from letting feedparser do it: feedparser repairs
+    double-encoded text (UTF-8 read as Latin-1) after sanitizing, and here
+    that repair has already been attempted, on the unsanitized markup. It
+    gives up on any character outside Latin-1, so such text stays unrepaired
+    when the only such characters sat in markup the sanitizer deletes
+    (a script, a style sheet, a dropped attribute).
+    """
+    content_type = detail.get("type", "text/html")
+    if detail.get("value", value) != value:
+        # feedparser keeps the first of two same-named elements but the
+        # detail of the last, so this detail's type says nothing about
+        # ``value``: treat it as HTML rather than risk leaving it as it came.
+        content_type = "text/html"
+    if not value or content_type not in _HTML_CONTENT_TYPES:
         return value
-    for field_name in ("summary", "summary_detail", "description"):
-        value = _coerce(entry.get(field_name))
-        if value:
-            return value
-    return ""
+    value = resolve_relative_uris(value, detail.get("base") or "", "utf-8", content_type)
+    return _sanitize_html(value, "utf-8", content_type)
+
+
+def _entry_content(entry: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
+    """The HTML payloads of a feedparser entry, best first, with their detail dicts."""
+    summary_detail = entry.get("summary_detail") or {}
+    candidates = [(detail.get("value"), detail) for detail in entry.get("content") or []]
+    candidates.append((entry.get("summary"), summary_detail))
+    candidates.append((summary_detail.get("value"), summary_detail))
+    if "summary" not in entry:
+        # feedparser answers "description" with the subtitle in that case.
+        candidates.append((entry.get("subtitle"), entry.get("subtitle_detail") or {}))
+    return [(value, detail) for value, detail in candidates if value]
+
+
+def _entry_html(entry: Entry) -> str:
+    """The entry's HTML: its own, or the first feed payload with anything in it.
+
+    A payload can be empty once sanitized (a lone ``<script>``); the next
+    one is used then, as when feedparser sanitized them all up front.
+    """
+    for value, detail in entry.raw_content:
+        html = _finish_markup(value, detail)
+        if html:
+            return html
+    return entry.content_html
 
 
 def _entries_from_feedparser(feed: feedparser.FeedParserDict) -> List[Entry]:
     entries: List[Entry] = []
     for raw in getattr(feed, "entries", None) or []:
         link = str(getattr(raw, "link", "") or "")
-        title = html_unescape(str(getattr(raw, "title", "") or "")).strip()
+        # Titles are short, so they are finished here; bodies wait until
+        # fetch_recent_posts() knows which entries are inside the window.
+        title = _finish_markup(
+            str(getattr(raw, "title", "") or ""), raw.get("title_detail") or {}
+        )
         entries.append(
             Entry(
                 id=str(getattr(raw, "id", "") or link),
                 link=link,
-                title=title,
+                title=html_unescape(title).strip(),
                 published=_extract_entry_datetime(raw),
-                content_html=_entry_content_html(raw),
+                content_html="",
+                raw_content=_entry_content(raw),
             )
         )
     return entries
@@ -665,6 +909,76 @@ def _parse_jekyll_listing(listing_url: str) -> ParsedFeed:
     return ParsedFeed(title=page_title, entries=entries)
 
 
+def _parse_iso_time_attr(raw: str | None) -> datetime | None:
+    value = (raw or "").strip()
+    if not value:
+        return None
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    else:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed
+
+
+def _parse_html_time_listing(listing_url: str) -> ParsedFeed:
+    """Build a feed from an HTML blog-index page whose post links carry ``<time datetime=...>``.
+
+    For modern static sites (e.g. Astro blogs such as thinkingmachines.ai/blog/)
+    that publish no RSS/Atom XML feed but expose each post card as an anchor
+    containing a heading and a ``<time datetime="YYYY-MM-DD">`` element.
+    """
+    payload = _fetch_feed_bytes(listing_url)
+    html_text = payload.decode("utf-8", errors="replace")
+    if not _looks_like_html(html_text):
+        raise RuntimeError(f"Failed to parse listing {listing_url}: not an HTML page")
+
+    soup = BeautifulSoup(html_text, "html.parser")
+    page_title = soup.title.get_text(strip=True) if soup.title else listing_url
+    entries: list[Entry] = []
+    seen_links: set[str] = set()
+    for anchor in soup.find_all("a", href=True):
+        time_tag = anchor.find("time", attrs={"datetime": True})
+        if time_tag is None:
+            continue
+        published = _parse_iso_time_attr(time_tag.get("datetime"))
+        if published is None:
+            continue
+        link = urljoin(listing_url, anchor["href"])
+        if link in seen_links:
+            continue
+        heading = anchor.find(["h1", "h2", "h3", "h4", "h5", "h6"])
+        if heading is not None:
+            raw_title = heading.get_text(" ", strip=True)
+        else:
+            time_text = time_tag.get_text(" ", strip=True)
+            full_text = anchor.get_text(" ", strip=True)
+            raw_title = full_text.replace(time_text, "").strip() if time_text else full_text
+        title = html_unescape(raw_title).strip()
+        if not title:
+            continue
+        seen_links.add(link)
+        entries.append(
+            Entry(
+                id=link,
+                link=link,
+                title=title,
+                published=published,
+                content_html="",
+            )
+        )
+    if not entries:
+        raise RuntimeError(
+            f"Failed to parse listing {listing_url}: no dated post links found"
+        )
+    return ParsedFeed(title=page_title, entries=entries)
+
+
 def parse_feed(
     feed_url: str,
     *,
@@ -676,6 +990,8 @@ def parse_feed(
     """Fetch and parse a feed into a normalized :class:`ParsedFeed`."""
     if parser == "jekyll_listing":
         return _parse_jekyll_listing(feed_url)
+    if parser == "html_time_listing":
+        return _parse_html_time_listing(feed_url)
     if parser is not None:
         raise RuntimeError(f"Unknown parser {parser!r} for {feed_url}")
     return _parse_feed(
@@ -715,9 +1031,9 @@ def _parse_feed(
 
     # Parse pre-fetched bytes instead of letting feedparser fetch the URL:
     # every request then runs under our own 20s timeout.
-    feed = feedparser.parse(payload)
+    feed = _parse_payload(payload)
     if feed.bozo:
-        sanitized_feed = feedparser.parse(_sanitize_feed_payload(payload))
+        sanitized_feed = _parse_payload(_sanitize_feed_payload(payload))
         if getattr(sanitized_feed, "entries", None) and (
             not sanitized_feed.bozo or not getattr(feed, "entries", None)
         ):
@@ -733,7 +1049,11 @@ def _parse_feed(
             logger.warning(
                 f"Feed {feed_url} reported parsing issues ({feed.bozo_exception}); continuing."
             )
-        feed_title = feed.feed.get("title") or feed.feed.get("link") or feed_url
+        feed_title = (
+        _finish_markup(feed.feed.get("title") or "", feed.feed.get("title_detail") or {})
+        or feed.feed.get("link")
+        or feed_url
+    )
         return ParsedFeed(title=feed_title, entries=entries)
 
     candidates: list[str] = []
@@ -780,8 +1100,15 @@ def fetch_recent_posts(
     cutoff: Optional[datetime] = None,
     max_candidates: int = 8,
     fetch_budget_seconds: float = 120.0,
+    needs_content: Callable[[FeedPost], bool] | None = None,
 ) -> List[FeedPost]:
-    """Return the posts of a feed published after ``cutoff``, as FeedPosts."""
+    """Return the posts of a feed published after ``cutoff``, as FeedPosts.
+
+    Posts whose feed text is very short are completed from their article
+    pages. ``needs_content`` exempts posts from that: the caller returns
+    False for those it will not use (already delivered ones), and their
+    pages are not fetched.
+    """
     logger.debug(f"Loading feed from {feed_url}")
     deadline = time.monotonic() + fetch_budget_seconds
     parsed = parse_feed(
@@ -822,7 +1149,7 @@ def fetch_recent_posts(
             # it fetched the URL itself); absolute links pass through as-is.
             link = urljoin(feed_url, link)
 
-        raw_html = entry.content_html
+        raw_html = _entry_html(entry)
         soup = BeautifulSoup(raw_html or "", "html.parser")
         text = _trim_boilerplate_lines(_normalize_text_blocks(soup.get_text("\n")))
         title = (entry.title or text or "New post").strip()
@@ -863,6 +1190,7 @@ def fetch_recent_posts(
             len(post.content_text) < _MIN_CONTENT_CHARS
             and post.url.startswith("http")
             and article_fetches < _MAX_ARTICLE_FETCHES_PER_FEED
+            and (needs_content is None or needs_content(post))
         ):
             article_fetches += 1
             article = _fetch_article_content(

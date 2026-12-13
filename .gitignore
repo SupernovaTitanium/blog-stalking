@@ -15,6 +15,8 @@ test.ipynb
 # Local run output
 artifacts/
 logs
+state/pending_digests.jsonl
+state/*.tmp
 models
 test-compose.yml
 

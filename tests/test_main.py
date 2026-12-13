@@ -204,5 +204,111 @@ class ReasoningEffortArgumentsTest(unittest.TestCase):
             self.assertEqual(post.translation, "翻譯")
 
 
+class UniformThresholdBatchAndDryRunTest(unittest.TestCase):
+    def _parse(self, flags=(), env=None):
+        with (
+            patch.object(main, "parser", argparse.ArgumentParser()),
+            patch.dict("os.environ", env or {}, clear=True),
+            patch("sys.argv", ["main.py", *flags]),
+        ):
+            return main._register_arguments()
+
+    def test_uniform_8000_threshold_applies_without_whitelist(self) -> None:
+        args = self._parse()
+        short_post = _post("https://terrytao.wordpress.com/short")
+        short_post.pinned = True
+        short_post.content_text = "a" * 7999
+
+        long_pinned = _post("https://terrytao.wordpress.com/long")
+        long_pinned.pinned = True
+        long_pinned.content_text = "a" * 8000
+
+        self.assertEqual(main._post_digest_mode(short_post, args), "full")
+        self.assertEqual(main._post_digest_mode(long_pinned, args), "deep_summary")
+
+    def test_batch_source_posts_route_to_digest_batch_and_stay_in_one_email(self) -> None:
+        args = self._parse()
+        batch_posts = []
+        for i in range(12):
+            p = _post(f"https://eccc.weizmann.ac.il/report/2026/{i}", source="Theory of Computing Report")
+            p.source_name = "Theory of Computing Report"
+            p.feed_url = "https://theory.report/rss20.xml"
+            p.batch_size = 10
+            p.content_text = f"Abstract for paper {i}"
+            batch_posts.append(p)
+
+        with patch("main.Translator") as translator_cls:
+            from translation import PostDigest
+
+            translator_cls.return_value.digest_batch.return_value = [
+                PostDigest(f"摘要 {i}", f"【論文】標題 {i}\n摘要 {i}", mode="batch_summary")
+                for i in range(12)
+            ]
+            failed = main._translate_posts(batch_posts, args)
+
+        self.assertEqual(failed, [])
+        translator_cls.return_value.digest_texts.assert_not_called()
+        translator_cls.return_value.digest_batch.assert_called_once()
+        self.assertEqual(translator_cls.return_value.digest_batch.call_args.kwargs["batch_size"], 10)
+        self.assertTrue(all(p.digest_mode == "batch_summary" for p in batch_posts))
+
+        # All 12 batch posts stay together as 1 logical unit even with max_posts=5
+        email_batches = _split_posts_for_email(batch_posts, max_posts=5, max_bytes=90000)
+        self.assertEqual(len(email_batches), 1)
+        self.assertEqual(len(email_batches[0]), 12)
+
+    def test_deep_summary_posts_exclude_raw_html_from_email_size_estimate(self) -> None:
+        posts = []
+        for i in range(3):
+            p = _post(f"https://example.com/long-{i}", content_html="<p>" + "x" * 50000 + "</p>")
+            p.digest_mode = "deep_summary"
+            p.summary = "簡短摘要"
+            p.translation = "【核心論點】\n精要摘要內容"
+            posts.append(p)
+
+        batches = _split_posts_for_email(posts, max_posts=5, max_bytes=20000)
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(len(batches[0]), 3)
+
+    def test_dry_run_skips_mailer_and_state_writes(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock
+
+        from translation import PostDigest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_path = tmp_path / "state.json"
+            feed_list = tmp_path / "feeds.json"
+            feed_list.write_text(json.dumps([{"feed": "https://a.example.com/feed"}]), encoding="utf-8")
+            html_dir = tmp_path / "out"
+
+            post = _post("https://a.example.com/1")
+            argv = [
+                "main.py",
+                "--dry-run",
+                "--feed_list", str(feed_list),
+                "--state_file", str(state_path),
+                "--email_html_dir", str(html_dir),
+                "--openai_api_key", "unit-test-dummy",
+                "--openai_model", "gpt-6.3-astra",
+            ]
+            mailer_cls = MagicMock()
+            with patch.object(main, "parser", argparse.ArgumentParser()), \
+                 patch("sys.argv", argv), \
+                 patch.object(main, "fetch_recent_posts", return_value=[post]), \
+                 patch.object(main.Translator, "digest_texts", return_value=[PostDigest("摘要", "翻譯")]), \
+                 patch.object(main, "Mailer", mailer_cls):
+                main.main()
+
+            mailer_cls.assert_not_called()
+            self.assertFalse(state_path.exists())
+            self.assertFalse((tmp_path / main.PENDING_DIGESTS_FILE).exists())
+            rendered_files = list(html_dir.glob("dryrun-digest-*.html"))
+            self.assertEqual(len(rendered_files), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
